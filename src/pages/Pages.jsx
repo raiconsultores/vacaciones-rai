@@ -2,6 +2,11 @@ import { useState, useEffect, useMemo } from 'react'
 import { useAuth } from '../hooks/useAuth'
 import { supabase } from '../lib/supabase'
 import { ini, fmtD, canSeeRes } from '../lib/helpers'
+import emailjs from '@emailjs/browser'
+
+const EJSVC      = import.meta.env.VITE_EMAILJS_SERVICE_ID
+const EJSTPL_RES = import.meta.env.VITE_EMAILJS_TEMPLATE_RESULTADO_ID
+const fmtLargo   = d => new Date(d+'T00:00:00').toLocaleDateString('es-GT',{day:'2-digit',month:'long',year:'numeric'})
 
 const ep = e => e==='pendiente'?'bp':e==='aprobada'?'ba':'br'
 const el = e => e==='pendiente'?'Pendiente':e==='aprobada'?'Aprobada':'Rechazada'
@@ -16,7 +21,7 @@ export function Solicitudes() {
   async function cargar(){
     setLoading(true)
     let {data}=await supabase.from('solicitudes')
-      .select('*,profiles:emp_id(nombre,puesto,color_bg,color_fg,jefe_id)')
+      .select('*,profiles:emp_id(nombre,email,puesto,color_bg,color_fg,jefe_id)')
       .eq('estado','pendiente').order('created_at',{ascending:true})
     let lista=data||[]
     if(profile.rol==='jefe') lista=lista.filter(s=>s.profiles?.jefe_id===profile.id)
@@ -25,6 +30,7 @@ export function Solicitudes() {
 
   async function resolver(sol,estado){
     await supabase.from('solicitudes').update({estado,aprobado_por:profile.id}).eq('id',sol.id)
+    let saldoRestante=null
     if(estado==='aprobada'&&sol.tipo==='Vacaciones'){
       let periodo=null
       if(sol.periodo_id){
@@ -45,6 +51,7 @@ export function Solicitudes() {
         await supabase.from('profiles').update({saldo:parseFloat(totalSaldo.toFixed(2))}).eq('id',sol.emp_id)
         // Guardar el saldo que quedó en el período tras esta solicitud, para la constancia
         await supabase.from('solicitudes').update({periodo_id:periodo.id,saldo_restante:parseFloat(nuevoSaldo.toFixed(2))}).eq('id',sol.id)
+        saldoRestante=nuevoSaldo
       }else{
         // Sin períodos con saldo: descontar directo del perfil
         const {data:emp}=await supabase.from('profiles').select('saldo').eq('id',sol.emp_id).single()
@@ -52,8 +59,28 @@ export function Solicitudes() {
           const nuevoSaldo=Math.max(0,(parseFloat(emp.saldo)||0)-sol.dias)
           await supabase.from('profiles').update({saldo:nuevoSaldo}).eq('id',sol.emp_id)
           await supabase.from('solicitudes').update({saldo_restante:parseFloat(nuevoSaldo.toFixed(2))}).eq('id',sol.id)
+          saldoRestante=nuevoSaldo
         }
       }
+    }
+    // EmailJS — avisar al colaborador del resultado, solo si está configurado
+    const emp=sol.profiles||{}
+    if(EJSVC&&EJSVC!=='PENDIENTE'&&EJSTPL_RES&&emp.email){
+      try{
+        const ap=estado==='aprobada'
+        await emailjs.send(EJSVC,EJSTPL_RES,{
+          to_email:emp.email, to_name:emp.nombre,
+          estado:ap?'APROBADA':'RECHAZADA',
+          estado_color:ap?'#166534':'#991b1b', estado_bg:ap?'#f0fdf4':'#fef2f2',
+          mensaje:ap?'¡Buenas noticias! Tu solicitud fue aprobada. Disfruta tu tiempo.'
+                    :'Tu solicitud no fue aprobada. Si tienes dudas, comunícate con tu jefe inmediato.',
+          tipo_solicitud:sol.tipo,
+          fecha_inicio:fmtLargo(sol.inicio), fecha_fin:fmtLargo(sol.fin),
+          dias_solicitados:sol.dias,
+          resuelto_por:profile.nombre,
+          saldo_restante:saldoRestante!=null?`${saldoRestante.toFixed(2)} días`:'—'
+        })
+      }catch(e){console.error('No se pudo enviar el correo de resultado',e)}
     }
     cargar()
   }
