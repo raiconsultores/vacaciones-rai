@@ -91,12 +91,14 @@ function ConstanciaPDF({ solicitud, colaborador, jefe }) {
   const puesto     = colaborador?.puesto || ''
   const jefNombre  = jefe?.nombre || ''
   const periodos   = colaborador?.periodos_vacaciones || []
-  const periodo    = periodos.find(p => p.id === solicitud?.periodo_id) || periodos.find(p => !p.vencido) || {}
+  const periodo    = periodos.find(p => p.id === solicitud?.periodo_id)
+    || periodos.filter(p => !p.vencido).sort((a, b) => new Date(a.inicio) - new Date(b.inicio))[0]
+    || {}
   const perIni     = periodo.inicio || ''
   const perFin     = periodo.fin    || ''
   const diasGozar  = solicitud?.dias || 0
-  const saldo      = parseFloat(periodo.saldo ?? colaborador?.saldo ?? 0)
-  const diasPend   = Math.max(0, saldo).toFixed(2)
+  // saldo_restante se guarda al aprobar; las solicitudes anteriores usan el saldo actual del período (ya descontado)
+  const diasPend   = Math.max(0, parseFloat(solicitud?.saldo_restante ?? periodo?.saldo ?? 0)).toFixed(2)
 
   return (
     <Document>

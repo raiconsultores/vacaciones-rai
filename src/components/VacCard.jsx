@@ -2,7 +2,10 @@ import { calcAntiguedad } from '../lib/helpers'
 
 export default function VacCard({ profile }) {
   const periodos = profile.periodos_vacaciones || []
-  const saldo    = parseFloat(profile.saldo) || 0
+  // Con períodos registrados, el saldo es la suma de lo disponible en cada uno (igual que el detalle de abajo)
+  const saldo    = periodos.length
+    ? periodos.reduce((s,p) => s+Math.max(0,(parseFloat(p.ganados)||0)-(parseFloat(p.usados)||0)), 0)
+    : parseFloat(profile.saldo) || 0
   const pct      = Math.min(100, Math.round((saldo / 15) * 100))
   const vc       = calcAntiguedad(profile.ingreso)
   const tg       = periodos.reduce((s,p) => s+(parseFloat(p.ganados)||0), 0)

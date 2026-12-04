@@ -55,7 +55,7 @@ export default function Solicitar() {
     try{
       const {error:dbErr}=await supabase.from('solicitudes').insert({
         emp_id:profile.id, tipo, inicio:ini, fin, dias, motivo:mot||'Sin especificar', estado:'pendiente',
-        periodo_id: tipo==='Vacaciones' ? periodoSeleccionado : null
+        periodo_id: tipo==='Vacaciones' ? (periodoSeleccionado || null) : null
       })
       if(dbErr) throw dbErr
 
@@ -95,7 +95,12 @@ export default function Solicitar() {
         <option>Permiso sin goce</option>
         <option>Compensatorio</option>
       </select>
-      {tipo==='Vacaciones'&&periodosConSaldo.length>1&&(
+      {tipo==='Vacaciones'&&periodosConSaldo.length===0&&(
+        <div style={{fontSize:12,color:'#991b1b',marginTop:6}}>
+          No tienes un período de vacaciones con saldo disponible.
+        </div>
+      )}
+      {tipo==='Vacaciones'&&periodosConSaldo.length>0&&(
         <>
           <label className="fl">Selecciona el período</label>
           <select className="fi" value={periodoSeleccionado} onChange={e=>setPeriodoSeleccionado(e.target.value)}>

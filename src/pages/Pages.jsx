@@ -26,19 +26,33 @@ export function Solicitudes() {
   async function resolver(sol,estado){
     await supabase.from('solicitudes').update({estado,aprobado_por:profile.id}).eq('id',sol.id)
     if(estado==='aprobada'&&sol.tipo==='Vacaciones'){
+      let periodo=null
       if(sol.periodo_id){
-        const {data:periodo}=await supabase.from('periodos_vacaciones').select('ganados,usados').eq('id',sol.periodo_id).single()
-        if(periodo){
-          const nuevoUsados=(parseFloat(periodo.usados)||0)+sol.dias
-          const nuevoSaldo=Math.max(0,(parseFloat(periodo.ganados)||0)-nuevoUsados)
-          await supabase.from('periodos_vacaciones').update({usados:nuevoUsados,saldo:nuevoSaldo}).eq('id',sol.periodo_id)
-        }
-        const {data:periodos}=await supabase.from('periodos_vacaciones').select('saldo,vencido').eq('user_id',sol.emp_id)
-        const totalSaldo=(periodos||[]).filter(p=>!p.vencido).reduce((s,p)=>s+(parseFloat(p.saldo)||0),0)
-        await supabase.from('profiles').update({saldo:parseFloat(totalSaldo.toFixed(2))}).eq('id',sol.emp_id)
+        const {data}=await supabase.from('periodos_vacaciones').select('id,ganados,usados').eq('id',sol.periodo_id).single()
+        periodo=data
       }else{
+        // Fallback para solicitudes sin periodo_id: período vigente más antiguo con saldo
+        const {data}=await supabase.from('periodos_vacaciones').select('id,ganados,usados')
+          .eq('user_id',sol.emp_id).eq('vencido',false).gt('saldo',0).order('inicio',{ascending:true}).limit(1)
+        periodo=data?.[0]||null
+      }
+      if(periodo){
+        const nuevoUsados=(parseFloat(periodo.usados)||0)+sol.dias
+        const nuevoSaldo=Math.max(0,(parseFloat(periodo.ganados)||0)-nuevoUsados)
+        await supabase.from('periodos_vacaciones').update({usados:nuevoUsados,saldo:nuevoSaldo}).eq('id',periodo.id)
+        const {data:periodos}=await supabase.from('periodos_vacaciones').select('saldo').eq('user_id',sol.emp_id)
+        const totalSaldo=(periodos||[]).reduce((s,p)=>s+(parseFloat(p.saldo)||0),0)
+        await supabase.from('profiles').update({saldo:parseFloat(totalSaldo.toFixed(2))}).eq('id',sol.emp_id)
+        // Guardar el saldo que quedó en el período tras esta solicitud, para la constancia
+        await supabase.from('solicitudes').update({periodo_id:periodo.id,saldo_restante:parseFloat(nuevoSaldo.toFixed(2))}).eq('id',sol.id)
+      }else{
+        // Sin períodos con saldo: descontar directo del perfil
         const {data:emp}=await supabase.from('profiles').select('saldo').eq('id',sol.emp_id).single()
-        if(emp) await supabase.from('profiles').update({saldo:Math.max(0,(parseFloat(emp.saldo)||0)-sol.dias)}).eq('id',sol.emp_id)
+        if(emp){
+          const nuevoSaldo=Math.max(0,(parseFloat(emp.saldo)||0)-sol.dias)
+          await supabase.from('profiles').update({saldo:nuevoSaldo}).eq('id',sol.emp_id)
+          await supabase.from('solicitudes').update({saldo_restante:parseFloat(nuevoSaldo.toFixed(2))}).eq('id',sol.id)
+        }
       }
     }
     cargar()
