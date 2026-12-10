@@ -416,27 +416,110 @@ export function Colaboradores(){
   const [periodos,setPeriodos]=useState([])
   const [ok,setOk]=useState('')
   const [err,setErr]=useState('')
+  const { profile } = useAuth()
+  const [verBajas,setVerBajas]=useState(false)
+  const [nuevo,setNuevo]=useState(null)
+  const [creado,setCreado]=useState(null)
+  const [nuevaPass,setNuevaPass]=useState('')
+  const [confBaja,setConfBaja]=useState(false)
+  const [trabajando,setTrabajando]=useState(false)
 
   useEffect(()=>{cargar()},[])
 
   async function cargar(){
-    const {data}=await supabase.from('profiles').select('*,periodos_vacaciones(*)').eq('activo',true).order('nombre')
+    const {data}=await supabase.from('profiles').select('*,periodos_vacaciones(*)').order('nombre')
     setLista(data||[]);setLoading(false)
   }
 
-  function abrirEdicion(u){setEditando({...u});setPeriodos(JSON.parse(JSON.stringify(u.periodos_vacaciones||[])));setOk('');setErr('')}
+  // Llama a la función del servidor (crear usuario, cambiar contraseña, baja/alta)
+  async function llamarFn(body){
+    const {data,error}=await supabase.functions.invoke('gestionar-colaborador',{body})
+    if(error){
+      let msg=error.message
+      try{const j=await error.context.json();if(j?.error)msg=j.error}catch{}
+      throw new Error(msg)
+    }
+    if(data?.error) throw new Error(data.error)
+    return data
+  }
+
+  function genPass(){
+    const abc='ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789'
+    const r=crypto.getRandomValues(new Uint32Array(10))
+    return Array.from(r,n=>abc[n%abc.length]).join('')
+  }
+  const vacioNuevo=()=>({nombre:'',email:'',puesto:'',depto:'',rol:'colaborador',jefe_id:'',ingreso:'',password:genPass()})
+  const posiblesJefes=lista.filter(x=>x.activo&&['jefe','admin','gerente'].includes(x.rol))
+
+  async function crearColaborador(){
+    setErr('')
+    const n=nuevo
+    if(!n.nombre.trim()||!n.email.trim()||!n.puesto.trim()||!n.ingreso){setErr('Nombre, correo, puesto y fecha de ingreso son obligatorios.');return}
+    if(n.password.length<8){setErr('La contraseña debe tener al menos 8 caracteres.');return}
+    setTrabajando(true)
+    try{
+      await llamarFn({accion:'crear',...n})
+      setCreado({nombre:n.nombre,email:n.email.trim().toLowerCase(),password:n.password})
+      setNuevo(null);cargar()
+    }catch(e){setErr(e.message)}
+    setTrabajando(false)
+  }
+
+  async function cambiarPass(){
+    setOk('');setErr('')
+    if(nuevaPass.length<8){setErr('La contraseña debe tener al menos 8 caracteres.');return}
+    setTrabajando(true)
+    try{await llamarFn({accion:'password',id:editando.id,password:nuevaPass});setOk('Contraseña cambiada. Compártela con el colaborador.');setNuevaPass('')}
+    catch(e){setErr(e.message)}
+    setTrabajando(false)
+  }
+
+  async function cambiarEstado(activo){
+    setOk('');setErr('');setTrabajando(true)
+    try{await llamarFn({accion:'estado',id:editando.id,activo});await cargar();cerrar()}
+    catch(e){setErr(e.message)}
+    setTrabajando(false)
+  }
+
+  function abrirEdicion(u){setEditando({...u});setPeriodos(JSON.parse(JSON.stringify(u.periodos_vacaciones||[])));setOk('');setErr('');setNuevaPass('');setConfBaja(false)}
   function cerrar(){setEditando(null)}
 
   async function guardar(){
     setOk('');setErr('')
     if(!editando.nombre||!editando.puesto){setErr('Nombre y puesto son obligatorios.');return}
+    // Validar fechas antes de tocar la base
+    for(const p of periodos){
+      if(p.inicio&&p.fin&&p.fin<p.inicio){setErr(`El período "${p.anio||'sin nombre'}" termina antes de empezar. Revisa las fechas.`);return}
+    }
     try{
       const nuevoSaldo=periodos.reduce((s,p)=>s+Math.max(0,(parseFloat(p.ganados)||0)-(parseFloat(p.usados)||0)),0)
-      await supabase.from('profiles').update({nombre:editando.nombre,puesto:editando.puesto,depto:editando.depto,ingreso:editando.ingreso,saldo:parseFloat(nuevoSaldo.toFixed(2))}).eq('id',editando.id)
-      await supabase.from('periodos_vacaciones').delete().eq('user_id',editando.id)
-      if(periodos.length) await supabase.from('periodos_vacaciones').insert(periodos.map(p=>({user_id:editando.id,anio:p.anio,inicio:p.inicio||null,fin:p.fin||null,ganados:parseFloat(p.ganados)||0,usados:parseFloat(p.usados)||0,saldo:Math.max(0,(parseFloat(p.ganados)||0)-(parseFloat(p.usados)||0)),vencido:p.vencido||false})))
+      // supabase-js no lanza excepciones: devuelve {error}. Hay que revisarlo en cada paso.
+      const jefe=lista.find(x=>x.id===editando.jefe_id)
+      const {error:e1}=await supabase.from('profiles').update({nombre:editando.nombre.trim(),puesto:editando.puesto,depto:editando.depto,ingreso:editando.ingreso||null,rol:editando.rol,jefe_id:editando.jefe_id||null,jefe_email:jefe?.email||null,saldo:parseFloat(nuevoSaldo.toFixed(2))}).eq('id',editando.id)
+      if(e1) throw e1
+
+      const fila=p=>({user_id:editando.id,anio:p.anio,inicio:p.inicio||null,fin:p.fin||null,ganados:parseFloat(p.ganados)||0,usados:parseFloat(p.usados)||0,saldo:Math.max(0,(parseFloat(p.ganados)||0)-(parseFloat(p.usados)||0)),vencido:p.vencido||false})
+
+      // 1) Eliminar solo los períodos que se quitaron en pantalla
+      const idsEnPantalla=new Set(periodos.filter(p=>p.id).map(p=>p.id))
+      const quitados=(editando.periodos_vacaciones||[]).filter(p=>!idsEnPantalla.has(p.id)).map(p=>p.id)
+      if(quitados.length){
+        const {error}=await supabase.from('periodos_vacaciones').delete().in('id',quitados)
+        if(error) throw new Error(error.code==='23503'?'No se puede eliminar un período que ya tiene solicitudes ligadas. Déjalo y márcalo como vencido.':error.message)
+      }
+      // 2) Actualizar los existentes (conservan su id, así no se rompe solicitudes.periodo_id)
+      for(const p of periodos.filter(p=>p.id)){
+        const {error}=await supabase.from('periodos_vacaciones').update(fila(p)).eq('id',p.id)
+        if(error) throw error
+      }
+      // 3) Insertar solo los nuevos
+      const nuevos=periodos.filter(p=>!p.id)
+      if(nuevos.length){
+        const {error}=await supabase.from('periodos_vacaciones').insert(nuevos.map(fila))
+        if(error) throw error
+      }
       setOk(`Guardado. Saldo: ${nuevoSaldo.toFixed(2)} días`);cargar();setTimeout(cerrar,1500)
-    }catch(e){setErr('Error: '+e.message)}
+    }catch(e){setErr('Error al guardar: '+e.message)}
   }
 
   function addPeriodo(){setPeriodos(p=>[...p,{anio:'',inicio:'',fin:'',ganados:15,usados:0,saldo:15,vencido:false}])}
@@ -447,13 +530,19 @@ export function Colaboradores(){
   return(
     <div>
       <div className="card">
-        <div className="card-title">Colaboradores activos <span style={{fontSize:12,color:'#94a3b8',fontWeight:400}}>{lista.length} registros</span></div>
-        {lista.map(u=>{
+        <div className="card-title" style={{display:'flex',alignItems:'center',justifyContent:'space-between',flexWrap:'wrap',gap:8}}>
+          <span>{verBajas?'Todos los colaboradores':'Colaboradores activos'} <span style={{fontSize:12,color:'#94a3b8',fontWeight:400}}>{lista.filter(x=>verBajas||x.activo).length} registros</span></span>
+          <button className="btn-add" style={{margin:0}} onClick={()=>{setErr('');setNuevo(vacioNuevo())}}><i className="ti ti-user-plus" style={{fontSize:13}}></i>Nuevo colaborador</button>
+        </div>
+        <label style={{fontSize:11,color:'#64748b',display:'flex',alignItems:'center',gap:5,cursor:'pointer',marginBottom:8}}>
+          <input type="checkbox" checked={verBajas} onChange={e=>setVerBajas(e.target.checked)}/> Ver también los dados de baja
+        </label>
+        {lista.filter(x=>verBajas||x.activo).map(u=>{
           const saldo=parseFloat(u.saldo)||0
           return(
-            <div key={u.id} className="col-row">
+            <div key={u.id} className="col-row" style={u.activo?undefined:{opacity:.55}}>
               <div style={{width:36,height:36,borderRadius:'50%',background:u.color_bg,color:u.color_fg,display:'flex',alignItems:'center',justifyContent:'center',fontSize:11,fontWeight:700,flexShrink:0}}>{ini(u.nombre)}</div>
-              <div className="col-info"><div className="col-name">{u.nombre}</div><div className="col-sub">{u.puesto} · {u.depto}</div></div>
+              <div className="col-info"><div className="col-name">{u.nombre}{!u.activo&&<span style={{fontSize:10,color:'#b91c1c',marginLeft:6}}>(de baja)</span>}</div><div className="col-sub">{u.puesto} · {u.depto}</div></div>
               <div style={{textAlign:'right',flexShrink:0,marginRight:10}}>
                 <div style={{fontWeight:700,color:'#0D4170',fontSize:13}}>{saldo.toFixed(2)} días</div>
                 <div style={{fontSize:10,color:'#94a3b8'}}>{(u.periodos_vacaciones||[]).length} períodos</div>
@@ -463,6 +552,55 @@ export function Colaboradores(){
           )
         })}
       </div>
+      {nuevo&&(
+        <div className="modal-bg open" onClick={e=>e.target===e.currentTarget&&setNuevo(null)}>
+          <div className="modal">
+            <h3>Nuevo colaborador <button className="modal-close" onClick={()=>setNuevo(null)}>×</button></h3>
+            <div className="grid2">
+              <div><label className="fl">Nombre completo</label><input className="fi-sm" value={nuevo.nombre} onChange={e=>setNuevo(x=>({...x,nombre:e.target.value}))}/></div>
+              <div><label className="fl">Correo</label><input type="email" className="fi-sm" value={nuevo.email} onChange={e=>setNuevo(x=>({...x,email:e.target.value}))}/></div>
+              <div><label className="fl">Puesto</label><input className="fi-sm" value={nuevo.puesto} onChange={e=>setNuevo(x=>({...x,puesto:e.target.value}))}/></div>
+              <div><label className="fl">Departamento</label><input className="fi-sm" list="deptos-rai" value={nuevo.depto} onChange={e=>setNuevo(x=>({...x,depto:e.target.value}))}/>
+                <datalist id="deptos-rai"><option value="Administración"/><option value="Operaciones"/><option value="Ventas"/><option value="Gerencia"/></datalist></div>
+              <div><label className="fl">Fecha de ingreso</label><input type="date" className="fi-sm" value={nuevo.ingreso} onChange={e=>setNuevo(x=>({...x,ingreso:e.target.value}))}/></div>
+              <div><label className="fl">Rol</label>
+                <select className="fi-sm" value={nuevo.rol} onChange={e=>setNuevo(x=>({...x,rol:e.target.value}))}>
+                  <option value="colaborador">Colaborador</option><option value="jefe">Jefe</option><option value="gerente">Gerente</option><option value="admin">Administrador</option>
+                </select></div>
+              <div><label className="fl">Jefe inmediato</label>
+                <select className="fi-sm" value={nuevo.jefe_id} onChange={e=>setNuevo(x=>({...x,jefe_id:e.target.value}))}>
+                  <option value="">— Sin jefe —</option>
+                  {posiblesJefes.map(j=><option key={j.id} value={j.id}>{j.nombre}</option>)}
+                </select></div>
+              <div><label className="fl">Contraseña inicial</label>
+                <div style={{display:'flex',gap:6}}><input className="fi-sm" value={nuevo.password} onChange={e=>setNuevo(x=>({...x,password:e.target.value}))}/><button className="btn-sm" type="button" onClick={()=>setNuevo(x=>({...x,password:genPass()}))}>Generar</button></div></div>
+            </div>
+            <div style={{fontSize:11,color:'#64748b',marginTop:8}}>Se crea su acceso y su primer período de vacaciones desde la fecha de ingreso. Los días ganados se calculan solos.</div>
+            <div style={{display:'flex',gap:10,marginTop:'1.25rem',justifyContent:'flex-end',flexWrap:'wrap'}}>
+              <button className="btn-sm" onClick={()=>setNuevo(null)}>Cancelar</button>
+              <button className="btn-p" style={{marginTop:0}} disabled={trabajando} onClick={crearColaborador}><i className="ti ti-user-plus" style={{fontSize:14}}></i>{trabajando?'Creando...':'Crear colaborador'}</button>
+            </div>
+            {err&&<div className="aerr">{err}</div>}
+          </div>
+        </div>
+      )}
+      {creado&&(
+        <div className="modal-bg open">
+          <div className="modal">
+            <h3>Colaborador creado <button className="modal-close" onClick={()=>setCreado(null)}>×</button></h3>
+            <div className="aok">{creado.nombre} ya puede entrar al portal.</div>
+            <div style={{background:'#f8fafc',borderRadius:8,padding:'10px 12px',marginTop:10,fontSize:13,lineHeight:1.7}}>
+              <div><b>Correo:</b> {creado.email}</div>
+              <div><b>Contraseña:</b> {creado.password}</div>
+            </div>
+            <div style={{fontSize:11,color:'#b91c1c',marginTop:8}}>Cópialas ahora: la contraseña no se vuelve a mostrar. Si se pierde, usa "Cambiar contraseña" en su ficha.</div>
+            <div style={{display:'flex',gap:10,marginTop:'1rem',justifyContent:'flex-end'}}>
+              <button className="btn-sm" onClick={()=>navigator.clipboard?.writeText(`Portal de Vacaciones RAI\nCorreo: ${creado.email}\nContraseña: ${creado.password}`)}>Copiar datos</button>
+              <button className="btn-p" style={{marginTop:0}} onClick={()=>setCreado(null)}>Listo</button>
+            </div>
+          </div>
+        </div>
+      )}
       {editando&&(
         <div className="modal-bg open" onClick={e=>e.target===e.currentTarget&&cerrar()}>
           <div className="modal">
@@ -472,7 +610,31 @@ export function Colaboradores(){
               <div><label className="fl">Puesto</label><input className="fi-sm" value={editando.puesto||''} onChange={e=>setEditando(x=>({...x,puesto:e.target.value}))}/></div>
               <div><label className="fl">Departamento</label><input className="fi-sm" value={editando.depto||''} onChange={e=>setEditando(x=>({...x,depto:e.target.value}))}/></div>
               <div><label className="fl">Ingreso</label><input type="date" className="fi-sm" value={editando.ingreso||''} onChange={e=>setEditando(x=>({...x,ingreso:e.target.value}))}/></div>
+              <div><label className="fl">Rol</label>
+                <select className="fi-sm" value={editando.rol||'colaborador'} disabled={editando.id===profile?.id} onChange={e=>setEditando(x=>({...x,rol:e.target.value}))}>
+                  <option value="colaborador">Colaborador</option><option value="jefe">Jefe</option><option value="gerente">Gerente</option><option value="admin">Administrador</option>
+                </select></div>
+              <div><label className="fl">Jefe inmediato</label>
+                <select className="fi-sm" value={editando.jefe_id||''} onChange={e=>setEditando(x=>({...x,jefe_id:e.target.value}))}>
+                  <option value="">— Sin jefe —</option>
+                  {posiblesJefes.filter(j=>j.id!==editando.id).map(j=><option key={j.id} value={j.id}>{j.nombre}</option>)}
+                </select></div>
             </div>
+            <div className="ssep" style={{marginTop:'1.25rem'}}>Acceso</div>
+            <div style={{display:'flex',gap:8,flexWrap:'wrap',alignItems:'flex-end'}}>
+              <div style={{flex:1,minWidth:180}}><label className="fl">Nueva contraseña (mín. 8)</label><input className="fi-sm" value={nuevaPass} onChange={e=>setNuevaPass(e.target.value)} placeholder="Escribe o genera una"/></div>
+              <button className="btn-sm" onClick={()=>setNuevaPass(genPass())}>Generar</button>
+              <button className="btn-sm" disabled={trabajando||!nuevaPass} onClick={cambiarPass}>Cambiar contraseña</button>
+            </div>
+            {editando.id!==profile?.id&&(
+              <div style={{marginTop:10}}>
+                {editando.activo
+                  ? (confBaja
+                      ? <div style={{display:'flex',gap:8,alignItems:'center',flexWrap:'wrap'}}><span style={{fontSize:12,color:'#b91c1c'}}>¿Dar de baja a {editando.nombre}? Ya no podrá entrar. Su historial se conserva.</span><button className="btn-del" disabled={trabajando} onClick={()=>cambiarEstado(false)}>Sí, dar de baja</button><button className="btn-sm" onClick={()=>setConfBaja(false)}>No</button></div>
+                      : <button className="btn-del" onClick={()=>setConfBaja(true)}><i className="ti ti-user-off" style={{fontSize:12}}></i> Dar de baja</button>)
+                  : <button className="btn-sm" disabled={trabajando} onClick={()=>cambiarEstado(true)}><i className="ti ti-user-check" style={{fontSize:12}}></i> Reactivar</button>}
+              </div>
+            )}
             <div className="ssep" style={{marginTop:'1.25rem'}}>Períodos de vacaciones</div>
             {periodos.map((p,i)=>{
               const ps=Math.max(0,(parseFloat(p.ganados)||0)-(parseFloat(p.usados)||0))
